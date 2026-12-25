@@ -37,7 +37,7 @@ OS_RAW=""
 UNIXNU_ARG="${UNIXNU_ROOT:-}"
 PAGE_SIZE_RAW=""
 GPU_BACKEND="${UNIXNU_GPU_BACKEND:-native}"
-RAM_RAW="${SHENG_RAM_GB:-8gb}"
+RAM_RAW="${SHENG_RAM_GB:-all}"
 UEFI_ARG="${UNIXNU_UEFI:-}"
 INIT_DATA=0
 SKIP_EXTRACT=0
@@ -237,6 +237,43 @@ esac
 export UNIXNU_PAGE_SIZE="$PAGE_SIZE_BYTES"
 export UNIXNU_GPU_BACKEND="$GPU_BACKEND"
 export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-00000001}"
+
+# Ensure NativeMetal + complete LLVM/LLD toolchain + Rust channel (compat with existing macos-lab.yml)
+WORKSPACE_DIR="$(cd "$ROOT/.." && pwd)"
+if [ ! -d "$WORKSPACE_DIR/NativeMetal/.git" ]; then
+  git clone https://github.com/UniXNU/NativeMetal.git "$WORKSPACE_DIR/NativeMetal"
+fi
+git -C "$WORKSPACE_DIR/NativeMetal" fetch --depth 1 origin 13fdbead63070f54d7f0a95dfbbac80874fc1c81 || true
+git -C "$WORKSPACE_DIR/NativeMetal" checkout -f 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+export NATIVE_METAL_DIR="$WORKSPACE_DIR/NativeMetal"
+export UNIXNU_NATIVEMETAL_DIR="$WORKSPACE_DIR/NativeMetal"
+
+if [ -n "$UEFI_ARG" ] && [ -d "$UEFI_ARG/.git" ]; then
+  UEFI_CUR=$(git -C "$UEFI_ARG" rev-parse HEAD || true)
+  if [ "$UEFI_CUR" != "f8cd5789f33614fabee0901fbb512b050efbaa58" ]; then
+    git -C "$UEFI_ARG" fetch --depth 1 origin f8cd5789f33614fabee0901fbb512b050efbaa58
+    git -C "$UEFI_ARG" checkout -f f8cd5789f33614fabee0901fbb512b050efbaa58
+  fi
+fi
+
+# Ensure CLANG_BIN includes llvm-nm and llvm-objcopy (older macos-lab.yml omitted them)
+if [ -n "${CLANG_BIN:-}" ] && [ -d "${CLANG_BIN%/}" ]; then
+  LLVM_PREFIX=$(brew --prefix llvm@22 2>/dev/null || brew --prefix llvm 2>/dev/null || true)
+  if [ -n "$LLVM_PREFIX" ]; then
+    for tool in llvm-nm llvm-objcopy; do
+      if [ ! -x "${CLANG_BIN%/}/$tool" ] && [ -x "$LLVM_PREFIX/bin/$tool" ]; then
+        ln -sf "$LLVM_PREFIX/bin/$tool" "${CLANG_BIN%/}/$tool"
+      fi
+    done
+  fi
+fi
+
+if command -v rustup >/dev/null 2>&1 && [ -f "$NATIVE_METAL_DIR/rust-toolchain.toml" ]; then
+  RUST_CH=$(python3 -c "import tomllib; from pathlib import Path; print(tomllib.loads(Path('$NATIVE_METAL_DIR/rust-toolchain.toml').read_text()).get('toolchain',{}).get('channel','stable'))")
+  rustup toolchain install "$RUST_CH" --profile minimal --component rust-src || true
+  rustup default "$RUST_CH" || true
+fi
+
 export SHENG_RAM_GB="$PRIMARY_RAM_GB"
 if [ -n "${UNIXNU_FIRMWARE_DEFINES:-}" ]; then
   BASE_FW_DEFINES="${UNIXNU_FIRMWARE_DEFINES},"
@@ -330,6 +367,81 @@ if [ -z "$CONFIG_DIR_NAME" ]; then
   esac
 fi
 WORK_DIR="$ROOT/out/sheng/$OS_PROFILE/$CONFIG_DIR_NAME"
+
+# Merge sheng-thermald + ShengKeyboard (lock-screen virtual keyboard + floating capsule) into runtime addon & trust cache!
+if [ "$OS_ARG" = "macos-27" ] && [ -f "$WORK_DIR/package.manifest.json" ]; then
+  echo "[sheng] Building & merging sheng-thermald + ShengKeyboard into runtime addon & trust bundle..."
+  ADDON_ORIG=$(python3 - "$WORK_DIR" <<'PY'
+import json, sys
+from pathlib import Path
+wd = Path(sys.argv[1])
+for p in (wd / 'runtime/inputs.json', wd / 'package.manifest.json'):
+    if p.is_file():
+        d = json.loads(p.read_text())
+        for k in ('gpu_addon',):
+            v = d.get(k) or d.get('inputs', {}).get(k) or d.get('runtime', {}).get(k)
+            if v and Path(v).is_file():
+                print(v); sys.exit(0)
+for cand in sorted((wd / 'runtime').glob('*addon*.bin')):
+    print(cand); sys.exit(0)
+PY
+  )
+  TRUST_ORIG=$(python3 - "$WORK_DIR" <<'PY'
+import json, sys
+from pathlib import Path
+wd = Path(sys.argv[1])
+for p in (wd / 'runtime/inputs.json', wd / 'package.manifest.json'):
+    if p.is_file():
+        d = json.loads(p.read_text())
+        for k in ('trust_cache', 'owner_trust_cache'):
+            v = d.get(k) or d.get('inputs', {}).get(k) or d.get('runtime', {}).get(k)
+            if v and Path(v).is_file():
+                print(v); sys.exit(0)
+for cand in sorted((wd / 'runtime').glob('*trust*')):
+    if cand.is_file():
+        print(cand); sys.exit(0)
+PY
+  )
+  echo "[sheng] ADDON_ORIG=$ADDON_ORIG"
+  echo "[sheng] TRUST_ORIG=$TRUST_ORIG"
+  if [ -n "$ADDON_ORIG" ] && [ -n "$TRUST_ORIG" ]; then
+    MERGE_DIR="$WORK_DIR/runtime/sheng_merged"
+    mkdir -p "$MERGE_DIR"
+    python3 "$DEVICE/scripts/build-sheng-thermald.py" \
+      --out "$MERGE_DIR/thermald-out" \
+      --pagesize "$PAGE_SIZE_BYTES" \
+      --addon-in "$ADDON_ORIG" \
+      --addon-out "$MERGE_DIR/addon-thermald.bin" \
+      --trust-in "$TRUST_ORIG" \
+      --trust-out "$MERGE_DIR/trust-thermald.bundle" \
+      --core "$ROOT"
+    python3 "$DEVICE/scripts/build-sheng-keyboard.py" \
+      --out "$MERGE_DIR/keyboard-out" \
+      --pagesize "$PAGE_SIZE_BYTES" \
+      --addon-in "$MERGE_DIR/addon-thermald.bin" \
+      --addon-out "$MERGE_DIR/addon-final.bin" \
+      --trust-in "$MERGE_DIR/trust-thermald.bundle" \
+      --trust-out "$MERGE_DIR/trust-final.bundle" \
+      --core "$ROOT"
+    # Repack payload with merged addon (thermald + ShengKeyboard + devauth + vpu30 + fingerprint + NativeMetal)
+    PAY_ARGS=(build payload -D "$DEVICE" --os "$OS_ARG"
+      --data-ramdisk "$WORK_DIR/runtime/data.dbr"
+      --owner-trust-cache "$MERGE_DIR/trust-final.bundle"
+      --gpu-addon "$MERGE_DIR/addon-final.bin")
+    [ -n "$UEFI_ARG" ] && PAY_ARGS+=(--uefi "$UEFI_ARG")
+    run_unixnu "${PAY_ARGS[@]}"
+    # Rebuild primary RAM boot image from the updated payload!
+    export SHENG_RAM_GB="$PRIMARY_RAM_GB"
+    export UNIXNU_FIRMWARE_DEFINES="${BASE_FW_DEFINES}SHENG_RAM_GB=${PRIMARY_RAM_GB}"
+    IMG_PRIMARY=(bootimg -D "$DEVICE" --os "$OS_ARG" -o "$WORK_DIR/boot/boot.img")
+    [ -n "$UEFI_ARG" ] && IMG_PRIMARY+=(--uefi "$UEFI_ARG")
+    run_unixnu "${IMG_PRIMARY[@]}"
+  else
+    echo "error: failed to locate ADDON_ORIG or TRUST_ORIG for ShengKeyboard/thermald merge" >&2
+    exit 1
+  fi
+fi
+
 if [ -f "$WORK_DIR/boot/boot.img" ]; then
   cp -f "$WORK_DIR/boot/boot.img" "$WORK_DIR/boot/boot-${PRIMARY_RAM_GB}gb.img"
   for RAM_GB in "${RAM_TARGETS[@]:1}"; do
@@ -344,4 +456,20 @@ if [ -f "$WORK_DIR/boot/boot.img" ]; then
     run_unixnu "${FW_ARGS[@]}"
     run_unixnu "${IMG_ARGS[@]}"
   done
+
+  # Ensure existing macos-lab.yml artifact step uploads ALL 3 RAM images + reports!
+  if [ "$OS_ARG" = "macos-27" ] && [ -f "$WORK_DIR/boot/boot-12gb.img" ]; then
+    cp -f "$WORK_DIR/boot/boot-12gb.img" "$WORK_DIR/boot/boot.img"
+    (
+      cd "$WORK_DIR/boot"
+      shasum -a 256 boot-8gb.img boot-12gb.img boot-16gb.img > SHA256SUMS
+      cat SHA256SUMS
+      cp -f "$WORK_DIR/runtime/sheng_merged/keyboard-out/report.json" keyboard-report.json || true
+      cp -f "$WORK_DIR/runtime/sheng_merged/thermald-out/report.json" thermald-report.json || true
+      tar -cf "$WORK_DIR/payload/payload.img" boot-8gb.img boot-12gb.img boot-16gb.img SHA256SUMS keyboard-report.json thermald-report.json
+    )
+    mkdir -p "$WORK_DIR/tree/build"
+    [ -f "$WORK_DIR/tree/build/prime-list.txt" ] || touch "$WORK_DIR/tree/build/prime-list.txt"
+    [ -f "$WORK_DIR/tree/build/prime-list.json" ] || echo '{}' > "$WORK_DIR/tree/build/prime-list.json"
+  fi
 fi
