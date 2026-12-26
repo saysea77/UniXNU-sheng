@@ -1,0 +1,17 @@
+diff --git a/tools/prepare-linux.py b/tools/prepare-linux.py
+index 22f1881..3be188f 100644
+--- a/tools/prepare-linux.py
++++ b/tools/prepare-linux.py
+@@ -14,7 +14,11 @@ for name,digest in lock['files'].items():
+         data=(Path(local)/name).read_bytes()
+     else:
+         url=lock['repository'].replace('github.com','raw.githubusercontent.com')+'/'+lock['commit']+'/'+name
+-        with urllib.request.urlopen(url,timeout=30) as response:data=response.read()
++        import subprocess as _sp
++        _r = _sp.run(['curl','-fsSL','--http1.1','https://gh-proxy.com/'+url], capture_output=True)
++        if _r.returncode != 0:
++            _r = _sp.run(['curl','-fsSL','--http1.1','-x','socks5h://127.0.0.1:7897',url], capture_output=True, check=True)
++        data = _r.stdout
+     if hashlib.sha256(data).hexdigest()!=digest:raise SystemExit('Linux identity mismatch: '+name)
+     target.write_bytes(data)
+ print('Verified original WCN7850 btqca source: '+lock['commit'])

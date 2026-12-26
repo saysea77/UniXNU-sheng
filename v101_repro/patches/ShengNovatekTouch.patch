@@ -1,0 +1,14 @@
+diff --git a/NvtProtocol.h b/NvtProtocol.h
+index 75cc294..b1a403f 100644
+--- a/NvtProtocol.h
++++ b/NvtProtocol.h
+@@ -122,7 +122,8 @@ int nvt_frame_header_valid(const uint8_t *frame);
+ // integrity words, the counter, the type and the payload's data type (+0x38), so the full 5 KB frame is only read when it is new.
+ #define NVT_THP_PEEK_LEN 64            // the window reaches the payload's data type at +0x38
+ #define NVT_THP_DATA_TYPE 0x38         // payload byte: what the frame carries
+-#define NVT_DATA_TYPE_AUX 0x1d         // non-matrix 240 Hz auxiliary frame; not processed by finger-only THP
++#define NVT_DATA_TYPE_AUX 0x1d
++#define NVT_DATA_TYPE_STYLUS NVT_DATA_TYPE_AUX         // non-matrix 240 Hz auxiliary frame; not processed by finger-only THP
+ int nvt_peek_frame_header(struct nvt_chip *c, uint8_t *hdr);   // hdr: NVT_THP_PEEK_LEN bytes
+ int nvt_peek_valid(const uint8_t *hdr);
+ unsigned nvt_peek_counter(const uint8_t *hdr);
