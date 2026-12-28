@@ -993,23 +993,43 @@ static void touchThread(void *, wait_result_t) {
         uint64_t lastAuxResetTicks = 0;
         const auto syncModes = [&]() {
             const bool resting = touchResting();
+            bool needPenEnable = false;
             if (!fingerModeConfirmed) {
                 const int rc = nvt_set_custom_cmd(&s->chip, 0x04, 0x00);
                 appliedCharger = appliedResponse = -1;
                 if (rc) return rc;
                 fingerModeConfirmed = true;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-                enablePenSwitch();
-#endif
+                needPenEnable = true;
             }
             const int online = __atomic_load_n(&gTouchCharger, __ATOMIC_ACQUIRE);
             if (!resting && online >= 0 && online != appliedCharger &&
-                !nvt_set_charger_mode(&s->chip, online)) appliedCharger = online;
+                !nvt_set_charger_mode(&s->chip, online)) {
+                appliedCharger = online;
+                needPenEnable = true;
+            }
             const int active = highResponse && !resting;
-            if (active == appliedResponse) return 0;
-            int rc = nvt_set_custom_cmd(&s->chip, 0x01, active ? 1 : 2);
-            if (!rc) rc = nvt_set_custom_cmd(&s->chip, 0x0f, active ? 1 : 0);
-            if (!rc) appliedResponse = active;
+            int rc = 0;
+            if (active != appliedResponse) {
+                rc = nvt_set_custom_cmd(&s->chip, 0x01, active ? 1 : 2);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                // Game mode (0x0f=1) suppresses NT36532E stylus scanning; keep active scan (0x01=1) and skip 0x0f when pen is enabled.
+                if (!rc && !penEnabled) rc = nvt_set_custom_cmd(&s->chip, 0x0f, active ? 1 : 0);
+#else
+                if (!rc) rc = nvt_set_custom_cmd(&s->chip, 0x0f, active ? 1 : 0);
+#endif
+                if (!rc) {
+                    appliedResponse = active;
+                    needPenEnable = true;
+                }
+            }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (!rc && penEnabled && !resting && needPenEnable) {
+                IOSleep(15);
+                enablePenSwitch();
+            }
+#else
+            (void)needPenEnable;
+#endif
             return rc;
         };
         const auto restoreScan = [&](bool reload) {

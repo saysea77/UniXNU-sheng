@@ -64,7 +64,7 @@ typedef struct {
     int32_t value[BmFields];
     uint64_t valid;               /* bit per field in the latest refresh */
     uint64_t charge_known;        /* last successful status/USB-online readings survive transient errors */
-    uint8_t cursor, in_flight, enabled, slow_due, os3_table, table_probed;
+    uint8_t cursor, in_flight, enabled, slow_due, os3_table, table_probed, os4_high_shift, os4_probed;
     uint32_t cycles_done, responses, notifications, errors, timeouts, ignored;
     uint32_t refresh_wanted;      /* a notification asked for a new cycle while one ran */
     int last_timeout;             /* the field the last timeout skipped, -1 none */
@@ -77,6 +77,7 @@ typedef struct {
     int32_t limit_result;
     int8_t keyboard_wanted, keyboard_acked, keyboard_in_flight; /* -1 unknown/none, 0 detached, 1 attached */
     uint8_t keyboard_tries;
+    uint8_t keyboard_prop, keyboard_in_flight_prop, keyboard_probe_idx, keyboard_disabled;
     uint32_t keyboard_sets;
     int32_t keyboard_result;
     /* Opt-in hardware bypass charge limit (0 disabled/default, 60..95 %) via OP_BOARD_SET 0x70 (XM_PROP_SMART_CHG). */

@@ -635,6 +635,7 @@ class ShengBattery : public IOPMPowerSource {
     static void penTick(OSObject *owner, IOTimerEventSource *sender) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
         if (!self || !self->wasUp || !self->penEnabled) return;
+        pen_power_set_os3(&self->penPower, self->bm.os3_table);
         pen_power_begin(&self->penPower, chargeNowMs());
         self->pump();
         sender->setTimeoutMS(1000);
@@ -690,14 +691,20 @@ class ShengBattery : public IOPMPowerSource {
                     }
                 }
             }
-            auth.os3_table = bm.os3_table;
-            n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
+            if (bm.table_probed && bm.os4_probed) {
+                auth.os3_table = bm.os3_table;
+                auth.os4_high_shift = bm.os4_high_shift;
+                n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
+            }
         }
         if (!n) {
             const uint32_t delay = sheng_charge_auth_wait_ms(&auth, chargeNowMs());
             if (delay) authTimer->setTimeoutMS(delay);
         }
-        if (!n && penEnabled) n = pen_power_next(&penPower, out);
+        if (!n && penEnabled) {
+            pen_power_set_os3(&penPower, bm.os3_table);
+            n = pen_power_next(&penPower, out);
+        }
         if (!n) return;
         if (sheng_adsp_send(channel, out, n)) native_battery_stats[15] = native_battery_stats[15] + 1;  // the timer skips the field
         request->setTimeoutMS(kRequestMs);
@@ -1199,6 +1206,7 @@ public:
     bool startBattery() {
         sheng_battmgr_init(&bm);
         pen_power_init(&penPower);
+        pen_power_set_os3(&penPower, bm.os3_table);
         { uint32_t penArg = 0; penEnabled = PE_parse_boot_argn("touch-pen", &penArg, sizeof penArg) && penArg == 1; }
         sheng_battmgr_ac_debounce_init(&acDebounce);
         sheng_ct_init(&chargeThermal);

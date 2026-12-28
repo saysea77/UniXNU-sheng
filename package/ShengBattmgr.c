@@ -78,14 +78,15 @@ static void check_charge_limit(ShengBattmgr *b);
 static uint8_t field_property(const ShengBattmgr *b, uint8_t field)
 {
     if (!b->os3_table) {
+        const uint8_t hi = b->os4_high_shift ? 1u : 0u;
         switch (field) {
         case BmGauge1Remaining: return 0x8au;
         case BmGauge1Full:      return 0x8bu;
-        case BmGauge2Remaining: return 0xa6u;
-        case BmGauge2Full:      return 0xa7u;
+        case BmGauge2Remaining: return (uint8_t)(0xa6u + hi);
+        case BmGauge2Full:      return (uint8_t)(0xa7u + hi);
         case BmPowerMax:        return 0x33u;
         case BmPdVerified:      return 0x18u;
-        case BmSlaveAuthentic:  return 0xa5u;
+        case BmSlaveAuthentic:  return (uint8_t)(0xa5u + hi);
         case BmInputSuspend:    return 0x2au;
         default: break;
         }
@@ -107,13 +108,30 @@ void sheng_battmgr_init(ShengBattmgr *b)
     b->thermal_wanted = b->thermal_acked = b->thermal_in_flight = -1;
 }
 
-/* Record the keyboard state locally only: the board's property table shifted left, so the old 0xe4 (228)
- * write now fails -514 in pmic_glink every cycle; latching wanted == acked keeps it out of the GLINK queue. */
+static uint8_t keyboard_probe_prop(const ShengBattmgr *b)
+{
+    static const uint8_t kOs3[4] = { 0xe3u, 0xe4u, 0xe5u, 0xe2u };
+    static const uint8_t kOs4[4] = { 0xe5u, 0xe4u, 0xe3u, 0xe2u };
+    static const uint8_t kOs2[4] = { 0xe4u, 0xe5u, 0xe3u, 0xe2u };
+    if (b->keyboard_probe_idx >= 4u) return 0u;
+    if (b->os3_table) return kOs3[b->keyboard_probe_idx];
+    return b->os4_high_shift ? kOs4[b->keyboard_probe_idx] : kOs2[b->keyboard_probe_idx];
+}
+
+/* Notify ADSP of magnetic keyboard attachment using OS2/OS3/OS4 verified property table
+ * (OS3=0xe3, OS2=0xe4, OS4=0xe5 verified from OS4.0.4.0 qti_battery_charger.ko);
+ * if all candidates fail, latches keyboard_disabled=1 so it never spams -514. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached)
 {
     attached = attached != 0;
+    if (b->keyboard_disabled) {
+        b->keyboard_wanted = (int8_t)attached;
+        b->keyboard_acked = (int8_t)attached;
+        b->keyboard_tries = 0;
+        return;
+    }
+    if (b->keyboard_wanted == (int8_t)attached && b->keyboard_acked == (int8_t)attached) return;
     b->keyboard_wanted = (int8_t)attached;
-    b->keyboard_acked = (int8_t)attached;
     b->keyboard_tries = 0;
 }
 
@@ -240,15 +258,22 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
 {
     if (sheng_battmgr_busy(b)) return 0;
-    if (b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
-        header(out, SHENG_BATTMGR_OP_BOARD_SET);
-        put32(out + 12, 0);
-        put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
-        put32(out + 20, (uint32_t)b->keyboard_wanted);
-        b->keyboard_in_flight = b->keyboard_wanted;
-        b->keyboard_acked = -1;  /* after a timeout the firmware may still have applied this write */
-        b->keyboard_tries++;
-        return SHENG_BATTMGR_REQUEST_BYTES;
+    if (b->table_probed && b->os4_probed && !b->keyboard_disabled &&
+        b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
+        const uint8_t kprop = b->keyboard_prop ? b->keyboard_prop : keyboard_probe_prop(b);
+        if (kprop) {
+            header(out, SHENG_BATTMGR_OP_BOARD_SET);
+            put32(out + 12, 0);
+            put32(out + 16, kprop);
+            put32(out + 20, (uint32_t)b->keyboard_wanted);
+            b->keyboard_in_flight = b->keyboard_wanted;
+            b->keyboard_in_flight_prop = kprop;
+            b->keyboard_acked = -1;  /* after a timeout the firmware may still have applied this write */
+            b->keyboard_tries++;
+            return SHENG_BATTMGR_REQUEST_BYTES;
+        }
+        b->keyboard_disabled = 1;
+        b->keyboard_acked = b->keyboard_wanted;
     }
     if (b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked && b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
         if (b->suspend_wanted == 1 && b->smart_chg_mode == 0) b->smart_chg_mode = 1;
@@ -310,9 +335,8 @@ static uint32_t wanted_limit(const ShengBattmgr *b, int port)
     return port == 1 ? b->sdp_limit_ua : port == 3 ? 1500000u : 0u;
 }
 
-/* After a cycle: never touch ICL on PD/PD_DRP/PD_PPS (6..8) ports (wanted_limit returns 0 for them); prefer
- * UsbAdapter over RealType/UsbType for SDP/CDP limits, up to 3 tries. Wait for 2 settled cycles and a sane
- * Vbus/UsbMax before clamping an SDP to 900 mA so a C-to-C PD contract is never overridden mid-negotiation. */
+/* After a cycle: only raise a confirmed PC USB SDP (port==1 on ALL three type fields, Vbus<5.5V,
+ * UsbMax<=900mA) so hot-plugging a 33W/67W/120W PD/PPS charger NEVER transiently trips USB_SET(5, 1500mA). */
 static void check_limit(ShengBattmgr *b)
 {
     if (!((b->valid >> BmUsbOnline) & 1u) || !b->value[BmUsbOnline]) {
@@ -320,14 +344,15 @@ static void check_limit(ShengBattmgr *b)
         b->limit_tries = 0;
         return;
     }
-    int port = ((b->valid >> BmUsbAdapter) & 1u) && b->value[BmUsbAdapter] > 0 ? b->value[BmUsbAdapter]
-             : ((b->valid >> BmRealType) & 1u) && b->value[BmRealType] > 0 ? b->value[BmRealType]
-             : ((b->valid >> BmUsbType) & 1u) ? b->value[BmUsbType] : 0;
+    const int adap = ((b->valid >> BmUsbAdapter) & 1u) ? b->value[BmUsbAdapter] : 0;
+    const int real = ((b->valid >> BmRealType) & 1u) ? b->value[BmRealType] : 0;
+    const int utyp = ((b->valid >> BmUsbType) & 1u) ? b->value[BmUsbType] : 0;
+    int port = adap > 0 ? adap : (real > 0 ? real : utyp);
     if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
-    /* 至少等 2 个刷新周期且确认电压 <6.5V、最大电流 <=1.5A，防止 C-to-C PD 头握手前被误锁 900mA */
     if (b->cycles_done < 2) return;
-    if (((b->valid >> BmUsbVoltage) & 1u) && b->value[BmUsbVoltage] >= 6500000) return;
-    if (port == 1 && ((b->valid >> BmUsbMax) & 1u) && b->value[BmUsbMax] > 1500000) return;
+    if (port != 1 || adap != 1 || real != 1) return;
+    if (((b->valid >> BmUsbVoltage) & 1u) && b->value[BmUsbVoltage] >= 5500000) return;
+    if (((b->valid >> BmUsbMax) & 1u) && b->value[BmUsbMax] > 900000) return;
     const uint32_t want = wanted_limit(b, port);
     if (!want || b->limit_tries >= 3) return;
     if ((b->valid >> BmUsbLimit) & 1u && b->value[BmUsbLimit] >= (int32_t)want - 100000) return;  /* 100 mA under it: input limiting */
@@ -469,6 +494,52 @@ static int finish(ShengBattmgr *b)
     if (b->cursor == NO_CYCLE || b->cursor < BmFields) return 0;
     b->cursor = NO_CYCLE;
     b->cycles_done++;
+    if (b->os3_table && !b->table_probed) {
+        const int any_probe_valid = (((b->valid >> BmGauge1Full) | (b->valid >> BmGauge2Full) | (b->valid >> BmSlaveAuthentic)) & 1u) != 0;
+        if (any_probe_valid || b->cycles_done >= 2u) {
+            /* HyperOS 3.0 reports dual fuel-gauge full capacities in uAh (~3M..6M at 0x8a/0xa2),
+             * Gauge2Remaining at 0xa1 (not 0/1 when Gauge1Remaining >= 100mAh), and SlaveAuthentic (0/1) at 0xa0. */
+            const int g1_rem = b->value[BmGauge1Remaining];
+            const int g2_rem = b->value[BmGauge2Remaining];
+            const int g1_ok = ((b->valid >> BmGauge1Full) & 1u) != 0 &&
+                              b->value[BmGauge1Full] >= 2500000 && b->value[BmGauge1Full] <= 12000000;
+            const int g2_ok = ((b->valid >> BmGauge2Full) & 1u) != 0 &&
+                              b->value[BmGauge2Full] >= 2500000 && b->value[BmGauge2Full] <= 12000000;
+            const int g2_rem_sane = !(((b->valid >> BmGauge1Remaining) & 1u) != 0 &&
+                                      ((b->valid >> BmGauge2Remaining) & 1u) != 0 &&
+                                      g1_rem >= 100000 && g2_rem >= 0 && g2_rem <= 1);
+            const int sa_ok = ((b->valid >> BmSlaveAuthentic) & 1u) != 0 &&
+                              (b->value[BmSlaveAuthentic] == 0 || b->value[BmSlaveAuthentic] == 1);
+            b->table_probed = 1;
+            if (!(g1_ok && g2_ok && g2_rem_sane && sa_ok)) {
+                b->os3_table = 0;
+                b->os4_high_shift = 0;
+                b->os4_probed = 0;
+                b->refresh_wanted = 2;
+            } else {
+                b->os4_probed = 1;
+            }
+        }
+    } else if (!b->os3_table && b->table_probed && !b->os4_probed) {
+        /* HyperOS 4 (OS4.0.4.0.XNXCNXM, verified from qti_battery_charger.ko) shifts >=0xa5 by +1:
+         * 0xa5=slave_chip_ok(1), 0xa6=slave_authentic(0/1), 0xa7=fg2_rm, 0xa8=fg2_fcc, 0xe5=keyboard_plugin.
+         * Under OS2 offsets (0xa5/0xa6/0xa7), OS4 reads 0xa6=0/1 (slave_authentic!) as Gauge2Remaining
+         * and 0xa7=fg2_rm (<2500mAh when <55%) as Gauge2Full. Checking BOTH catches OS4 at 1%..100% SOC! */
+        const int sa_ok = ((b->valid >> BmSlaveAuthentic) & 1u) != 0 &&
+                          (b->value[BmSlaveAuthentic] == 0 || b->value[BmSlaveAuthentic] == 1);
+        const int g1_rem_raw = ((b->valid >> BmGauge1Remaining) & 1u) ? b->value[BmGauge1Remaining] : 0;
+        const int g1_rem_mah = g1_rem_raw > 100000 ? g1_rem_raw / 1000 : g1_rem_raw;
+        const int g2_rem_raw = ((b->valid >> BmGauge2Remaining) & 1u) ? b->value[BmGauge2Remaining] : -1;
+        const int g2_rem_is_bool = (g1_rem_mah >= 100 && g2_rem_raw >= 0 && g2_rem_raw <= 1);
+        const int g2_val = b->value[BmGauge2Full];
+        const int g2_mah = g2_val > 100000 ? g2_val / 1000 : g2_val;
+        const int g2_ok = ((b->valid >> BmGauge2Full) & 1u) != 0 && g2_mah >= 2500 && g2_mah <= 12000;
+        b->os4_probed = 1;
+        if (!(sa_ok && g2_ok) || g2_rem_is_bool) {
+            b->os4_high_shift = 1;
+            b->refresh_wanted = 2;
+        }
+    }
     check_limit(b);
     check_charge_limit(b);
     if (b->refresh_wanted) {
@@ -481,7 +552,7 @@ static int finish(ShengBattmgr *b)
 
 void sheng_battmgr_timeout(ShengBattmgr *b)
 {
-    if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;}
+    if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_in_flight_prop = 0; b->keyboard_result = -60; b->timeouts++; return;}
     if (b->suspend_in_flight >= 0) {
         const int8_t sent = b->suspend_in_flight;
         const uint32_t sent_val = b->suspend_in_flight_val;
@@ -525,15 +596,26 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     if (opcode == SHENG_BATTMGR_OP_BOARD_SET) {
         if (length < 24) {b->ignored++; return BmIgnored;}
         const uint32_t prop = le32(data + 12);
-        if (prop == SHENG_BATTMGR_KEYBOARD_PLUGIN) {
-            if (b->keyboard_in_flight < 0) {b->ignored++; return BmIgnored;}
+        if (b->keyboard_in_flight >= 0 && prop == (uint32_t)b->keyboard_in_flight_prop) {
             b->keyboard_result = (int32_t)le32(data + 20);
             if (!b->keyboard_result) {
+                b->keyboard_prop = b->keyboard_in_flight_prop;
                 b->keyboard_acked = b->keyboard_in_flight;
                 b->keyboard_sets++;
                 sheng_battmgr_refresh(b, 0);
-            } else b->errors++;
+            } else {
+                b->errors++;
+                if (!b->keyboard_prop) {
+                    b->keyboard_probe_idx++;
+                    b->keyboard_tries = 0;
+                    if (b->keyboard_probe_idx >= 4u) {
+                        b->keyboard_disabled = 1;
+                        b->keyboard_acked = b->keyboard_wanted;
+                    }
+                }
+            }
             b->keyboard_in_flight = -1;
+            b->keyboard_in_flight_prop = 0;
             return BmAnswer;
         }
         if (prop == SHENG_BATTMGR_SMART_CHG) {
@@ -623,18 +705,9 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     if (opcode != kFields[b->cursor].opcode || property != field_property(b, b->cursor)) {b->ignored++; return BmIgnored;}
     b->responses++;
     if (result) {
-        if (b->cursor == BmSlaveAuthentic && b->os3_table && !b->table_probed) {
-            /* HyperOS 2.0 ADSP rejects OS 3.0+ SlaveAuthentic (0xa0); switch to OS 2.0 table cleanly */
-            b->os3_table = 0;
-            b->table_probed = 1;
-            b->refresh_wanted = 1;
-        }
         b->errors++;
         b->valid &= ~(UINT64_C(1) << b->cursor);
     } else {
-        if (b->cursor == BmSlaveAuthentic && !b->table_probed) {
-            b->table_probed = 1;
-        }
         b->value[b->cursor] = (int32_t)value;
         b->valid |= UINT64_C(1) << b->cursor;
         b->charge_known |= (UINT64_C(1) << b->cursor) & ((UINT64_C(1) << BmStatus) | (UINT64_C(1) << BmUsbOnline));

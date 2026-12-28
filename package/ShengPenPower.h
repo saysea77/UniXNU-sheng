@@ -12,6 +12,7 @@ typedef struct {
     uint64_t sampled_ms, started_ms;
     int32_t last_result;
     uint8_t active, in_flight, cursor;
+    uint8_t base_prop;
 } ShengPenPower;
 static inline uint32_t pen_power_u32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -22,10 +23,18 @@ static inline void pen_power_put(uint8_t *p, uint32_t v) {
 static inline void pen_power_init(ShengPenPower *p) {
     uint8_t *b = (uint8_t *)p;
     for (unsigned i = 0; i < sizeof(*p); ++i) b[i] = 0;
+    p->base_prop = 0x52u;
 }
 static inline void pen_power_invalidate(ShengPenPower *p) {
     p->active = p->in_flight = 0; p->valid = p->pending_valid = 0;
     p->sampled_ms = 0; ++p->sequence;
+}
+static inline void pen_power_set_os3(ShengPenPower *p, uint8_t os3_table) {
+    const uint8_t base = os3_table ? 0x52u : 0x53u;
+    if (p->base_prop != base) {
+        p->base_prop = base;
+        if (!p->in_flight) pen_power_invalidate(p);
+    }
 }
 static inline void pen_power_begin(ShengPenPower *p, uint64_t now) {
     if (p->active) return;
@@ -38,10 +47,13 @@ static inline unsigned pen_power_field(const ShengPenPower *p) {
         PenPlaceError, PenSoc, PenTxState, PenIout, PenVout, PenMacLow, PenMacHigh};
     return order[p->cursor];
 }
+static inline uint32_t pen_power_prop(const ShengPenPower *p) {
+    return (p->base_prop ? (uint32_t)p->base_prop : 0x53u) + pen_power_field(p);
+}
 static inline unsigned pen_power_next(ShengPenPower *p, uint8_t out[24]) {
     if (!p->active || p->in_flight) return 0;
     pen_power_put(out, 32778); pen_power_put(out + 4, 1); pen_power_put(out + 8, 0x50);
-    pen_power_put(out + 12, 0); pen_power_put(out + 16, 0x53 + pen_power_field(p));
+    pen_power_put(out + 12, 0); pen_power_put(out + 16, pen_power_prop(p));
     pen_power_put(out + 20, 0); p->in_flight = 1; return 24;
 }
 static inline int pen_power_advance(ShengPenPower *p, uint64_t now) {
@@ -54,7 +66,7 @@ static inline int pen_power_advance(ShengPenPower *p, uint64_t now) {
 static inline int pen_power_receive(ShengPenPower *p, const uint8_t *data, unsigned size, uint64_t now) {
     if (!p->in_flight || size < 24 || pen_power_u32(data) != 32778 ||
         pen_power_u32(data + 4) != 1 || pen_power_u32(data + 8) != 0x50 ||
-        pen_power_u32(data + 12) != 0x53 + pen_power_field(p)) return 0;
+        pen_power_u32(data + 12) != pen_power_prop(p)) return 0;
     const unsigned field = pen_power_field(p);
     const uint32_t value = pen_power_u32(data + 16);
     p->last_result = (int32_t)pen_power_u32(data + 20);

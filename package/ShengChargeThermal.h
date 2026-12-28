@@ -116,33 +116,40 @@ typedef struct {
     uint8_t write_due;          /* 1 if ADSP properties should be updated */
 } ShengCtOutput;
 
-/* Official sheng [MONITOR-BAT] table (thermal-normal.conf / thermal-chg-only.conf). */
+/* Golden balanced screen-on [MONITOR-BAT] table:
+ * Keep PPS charge pumps active (lvl <= 3) up to 42.5 C virtual skin temp so heavy CPU/video loads
+ * (which raise virtual temp to ~41 C while real battery is still ~34 C) never drop PPS to 5V/drain,
+ * while strictly enforcing thermal cutback >= 43 C + raw battery 45/46/47 C JEITA & 60 C USB NTC. */
 static const ShengCtMonitorStep kShengCtMonitorBat[SHENG_CT_MONITOR_LEVELS] SHENG_CT_RO_CONST = {
-    { 33000, 31000,  300u },
-    { 34000, 33000,  700u },
-    { 35000, 34000,  700u },
-    { 37000, 35000,  800u },
-    { 38500, 37000,  900u },
-    { 39000, 38500, 1000u },
-    { 39500, 39300, 1000u },
-    { 41000, 40000, 1100u },
-    { 42000, 41000, 1300u },
-    { 43000, 42000, 1400u },
-    { 44500, 43000, 1400u },
-    { 45000, 44500, 1500u },
+    { 37500, 36000,  100u },
+    { 39500, 38000,  200u },
+    { 41500, 40000,  300u },
+    { 42500, 41000,  400u },
+    { 43000, 41500,  600u },
+    { 43500, 42000,  800u },
+    { 44000, 42500,  900u },
+    { 44500, 43000, 1000u },
+    { 45000, 43500, 1100u },
+    { 45500, 44000, 1200u },
+    { 46000, 44500, 1400u },
+    { 46500, 45000, 1500u },
 };
 
-/* Official sheng [SIC-BAT] table (thermal-normal.conf, 9 tiers). */
+/* Hardware-verified screen-on [SIC-BAT] table for sheng SC8581 4:1 charge pump:
+ * Live b12ba459 telemetry proved ADSP requires fcc >= ~12A (with lvl <= 3) to engage/keep the 17V
+ * PPS charge pump (at 7.1-9.5A it drops back to 4.72V buck ~10W, stalling during video playback).
+ * Cap max at 14.5A (~45-50W ceiling even on 120W chargers) and keep >= 12A up to 42.5 C virtual
+ * (real battery ~34 C during heavy video load), with full cutback >= 43 C + 45/46/47 C JEITA + 60 C USB. */
 static const ShengCtSicStep kShengCtSicNormal[SHENG_CT_SIC_NORMAL_LEVELS] SHENG_CT_RO_CONST = {
     { 15000, 14000,     0,        0,      0, 0, 22000u, 22000u },
-    { 33500, 29000, 34700,        0,      0, 0, 22000u, 22000u },
-    { 35500, 34500, 36000, 10650000, 670000, 0, 22000u,  7300u },
-    { 38500, 37500, 39200, 10650000, 670000, 0, 20000u,  7100u },
-    { 39500, 39000, 40000, 10650000, 670000, 0, 18000u,  5000u },
-    { 40500, 39700, 43000, 10650000, 670000, 0, 10000u,  4000u },
-    { 44000, 43500, 44000, 10650000, 670000, 0,  1000u,  1000u },
-    { 45000, 44500, 45000, 10650000, 670000, 0,   500u,   500u },
-    { 45500, 45000, 45500, 10650000, 670000, 0,   300u,   300u },
+    { 35000, 33000, 36500,        0,      0, 0, 18000u, 18000u },
+    { 37000, 35500, 38500, 10650000, 670000, 0, 18000u, 14000u },
+    { 39500, 38000, 40800, 10650000, 670000, 0, 16000u, 13000u },
+    { 41500, 40000, 42200, 10650000, 670000, 0, 14000u, 12000u },
+    { 43000, 42000, 43500, 10650000, 670000, 0, 12000u,  8000u },
+    { 44000, 43000, 44500, 10650000, 670000, 0,  5000u,  2500u },
+    { 45000, 44000, 45200, 10650000, 670000, 0,  1200u,   600u },
+    { 45800, 45200, 45800, 10650000, 670000, 0,   300u,   300u },
 };
 
 /* Official sheng [CHG-ONLY-SIC-BAT] table (thermal-chg-only.conf, 9 tiers). */
@@ -344,6 +351,7 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     }
 
     /* Profile transition: reset SIC hysteresis/history cleanly while retaining current FCC. */
+    const uint8_t was_active = st->active;
     const uint8_t next_profile = sheng_ct_select_profile(st, in);
     if (!st->active || next_profile != st->profile) {
         st->profile = next_profile;
@@ -456,7 +464,8 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     out->usb_hot = st->usb_hot;
     out->thermal_level = st->applied_level;
     out->fcc_ua = st->applied_fcc_ua;
-    out->write_due = (fcc_changed || lvl_changed) ? 1u : 0u;
+    /* Always emit initial (level, fcc) write on first plug-in tick so ADSP releases any stale boot/sleep throttle. */
+    out->write_due = (!was_active || fcc_changed || lvl_changed) ? 1u : 0u;
 }
 
 #ifdef __cplusplus

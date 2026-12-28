@@ -36,7 +36,7 @@ typedef struct {
     uint32_t unlock_mask;
     int32_t unlock_last_err;
     uint8_t online, enabled, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled;
-    uint8_t pd_pending, pd_auth_started, host_role_sent, adapter_step, usb_type, recheck_count, unlock_done, os3_table;
+    uint8_t pd_pending, pd_auth_started, host_role_sent, adapter_step, usb_type, recheck_count, unlock_done, os3_table, os4_high_shift;
     uint8_t challenge[32], expected[32];
 } ShengChargeAuth;
 

@@ -17,6 +17,9 @@ static const uint8_t diagnostic_properties_os2[ChargeDiagnosticCount] = {
 static inline uint8_t prop_os(const ShengChargeAuth *a, uint8_t os3_id, uint8_t os2_id) {
     return a->os3_table ? os3_id : os2_id;
 }
+static inline uint8_t slave_auth_prop(const ShengChargeAuth *a) {
+    return a->os3_table ? 0xa0u : (a->os4_high_shift ? 0xa6u : 0xa5u);
+}
 /* Public protocol constants from xiaomi-mipps-auth / SharkyWoA qcom_battmgr_mipps.c. */
 static const char *const gauge_keys[] = {
     "45f0f5a023b09a7437d9b85a6ea2033539321d5437b9543f3f2292e0c966d675",
@@ -134,10 +137,10 @@ void sheng_charge_auth_reconnect(ShengChargeAuth *a, uint64_t now) {
     const ShengChargeCrypto crypto = a->crypto;
     const uint32_t generation = a->generation, pending = a->pending, opcode = a->opcode,
                    property = a->property, bytes = a->pending_bytes, gauges = a->gauge_verified;
-    const uint8_t os3 = a->os3_table;
+    const uint8_t os3 = a->os3_table, os4 = a->os4_high_shift;
     sheng_charge_auth_init(a, &crypto);
     a->generation = generation; a->due_ms = now;
-    a->gauge_verified = gauges; a->os3_table = os3;
+    a->gauge_verified = gauges; a->os3_table = os3; a->os4_high_shift = os4;
     if (pending) {
         a->pending = a->cancelled = 1;
         a->opcode = opcode; a->property = property; a->pending_bytes = bytes;
@@ -208,17 +211,17 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
     }
     switch (a->state) {
     case ChargeGaugeSelect:
-        if (!a->os3_table) { a->state = ChargeGaugeCheck; return scalar(a, out, Get, a->slave ? prop_os(a, 0xa0u, 0xa5u) : Authentic, 0); }
+        if (!a->os3_table) { a->state = ChargeGaugeCheck; return scalar(a, out, Get, a->slave ? slave_auth_prop(a) : Authentic, 0); }
         return scalar(a, out, Set, VerifySlaveFlag, a->slave);
     case ChargeGaugeCheck:
-        return scalar(a, out, Get, a->slave ? prop_os(a, 0xa0u, 0xa5u) : Authentic, 0);
+        return scalar(a, out, Get, a->slave ? slave_auth_prop(a) : Authentic, 0);
     case ChargeGaugeChallenge:
         a->crypto.random(a->challenge, 32); a->tries++;
         request(a, out, Set, VerifyDigest, 52); memcpy(out + 16, a->challenge, 32); out[48] = a->slave; return 52;
     case ChargeGaugeDigest:
         request(a, out, Get, VerifyDigest, 52); out[48] = a->slave; return 52;
     case ChargeGaugeMark:
-        return scalar(a, out, Set, a->slave ? prop_os(a, 0xa0u, 0xa5u) : Authentic, 1);
+        return scalar(a, out, Set, a->slave ? slave_auth_prop(a) : Authentic, 1);
     case ChargeHostRole:
         if (a->host_ready == -16) {
             a->unlock_done = 1;
