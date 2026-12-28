@@ -274,6 +274,24 @@ if [ "$NO_DEPS" = 0 ] && [ -f "$WIFI_FETCH" ]; then
   fi
 fi
 
+# Dual-boot patch: point NativeUfs root partition from "userdata" to "linux"
+python3 - "$ROOT" "$DEVICE" <<'PY'
+import sys
+from pathlib import Path
+old = '#define NATIVE_UFS_ROOT_PARTITION "userdata"'
+new = '#define NATIVE_UFS_ROOT_PARTITION "linux"'
+hits = 0
+for base in sys.argv[1:]:
+    for p in Path(base).rglob('RootLayout.h'):
+        txt = p.read_text(encoding='utf-8', errors='ignore')
+        if old in txt:
+            p.write_text(txt.replace(old, new), encoding='utf-8')
+            print(f'[dualboot] patched {p} -> NATIVE_UFS_ROOT_PARTITION="linux"')
+            hits += 1
+if hits == 0:
+    print('[dualboot] WARNING: RootLayout.h not found yet (will check after fetch)')
+PY
+
 # Handle proprietary vendor firmware extraction cleanly (uses @fetch mirror when VENDOR_SOURCE is unset).
 if [ "$SKIP_EXTRACT" = 0 ] && [ -f "$DEVICE/scripts/extract-files.py" ]; then
   if [ -n "$VENDOR_SOURCE" ]; then
